@@ -1,10 +1,12 @@
 """Read in-game text out loud: screenshot -> text (Claude vision or Windows OCR) -> natural voice.
 
-Voices: Microsoft neural voices through edge-tts (free, no key, no GPU). Falls back to Kokoro offline.
+Voices: Microsoft neural voices through edge-tts (free, no key, no GPU). Falls back to Kokoro offline
+(only when its model files are there), then to the built-in Windows voice (SAPI).
 """
 
 import asyncio
 import json
+import math
 import re
 import subprocess
 import threading
@@ -126,6 +128,15 @@ def kokoro_paths(models_dir=None) -> tuple[Path, Path]:
     return m / "kokoro-v1.0.onnx", m / "voices-v1.0.bin"
 
 
+def sapi_rate(rate: str) -> int:
+    """edge-tts rate like "+10%" -> SAPI Rate -10..10. SAPI rate 10 is about 3x as fast, -10 about 1/3."""
+    m = re.fullmatch(r"\s*([+-]?\d+(?:\.\d+)?)\s*%?\s*", rate or "")
+    if not m:
+        return 0
+    f = max(1 + float(m.group(1)) / 100, 1e-3)
+    return max(-10, min(10, round(10 * math.log(f, 3))))
+
+
 class Speaker:
     """Speaks text with an edge-tts neural voice; synthesises the next chunk while the current one plays.
     stop() interrupts immediately."""
@@ -140,15 +151,19 @@ class Speaker:
         self._gen_lock = threading.Lock()
         self._kokoro = None
 
-    def stop(self):
+    def stop(self) -> int:
+        """Cut off what is playing. Returns a ticket for say(gen=...): take it on the calling thread, so the
+        newest request wins even when the worker threads start out of order."""
         with self._gen_lock:
             self.gen += 1
+            ticket = self.gen
         self.stop_flag.set()
         try:
             import sounddevice as sd
             sd.stop()
         except Exception:
             pass
+        return ticket
 
     def _edge_audio(self, text: str, voice: str, rate: str) -> np.ndarray:
         import edge_tts
@@ -177,14 +192,42 @@ class Speaker:
             samples = np.interp(np.arange(0, len(samples), sr / 24000), np.arange(len(samples)), samples)
         return samples.astype(np.float32)
 
-    def say(self, text: str, voice: str, rate: str = "+0%"):
+    def _sapi_audio(self, text: str, rate: str = "+0%") -> np.ndarray:
+        """Built-in Windows voice (offline, no download) into memory: 22 kHz 16-bit mono -> float32 at 24 kHz."""
+        import pythoncom
+        import win32com.client
+        pythoncom.CoInitialize()             # COM is per thread; say() synthesises in a worker thread
+        v = ms = fmt = None
+        try:
+            v = win32com.client.Dispatch("SAPI.SpVoice")
+            ms = win32com.client.Dispatch("SAPI.SpMemoryStream")
+            fmt = win32com.client.Dispatch("SAPI.SpAudioFormat")
+            fmt.Type = 22                    # SAFT22kHz16BitMono
+            ms.Format = fmt
+            v.AudioOutputStream = ms
+            v.Rate = sapi_rate(rate)
+            v.Speak(text, 16)                # SVSFIsNotXML: read "<" as text
+            data = bytes(ms.GetData())
+        finally:
+            v = ms = fmt = None              # release the COM objects before CoUninitialize (else a warning)
+            pythoncom.CoUninitialize()
+        samples = np.frombuffer(data, dtype=np.int16).astype(np.float32) / 32768
+        samples = np.interp(np.arange(0, len(samples), 22050 / 24000), np.arange(len(samples)), samples)
+        return samples.astype(np.float32)
+
+    def say(self, text: str, voice: str, rate: str = "+0%", gen: int | None = None):
         """Blocking. Call from a worker thread. A newer say() or stop() replaces this one - calls
-        never queue up behind each other (that read whole answers after a few F7 presses)."""
+        never queue up behind each other (that read whole answers after a few F7 presses).
+        gen: a ticket from stop() taken on the calling thread; None = take one now."""
         import sounddevice as sd
         from concurrent.futures import ThreadPoolExecutor
         with self._gen_lock:
-            self.gen += 1
-            my = self.gen
+            if gen is None:
+                self.gen += 1
+                gen = self.gen
+            my = gen
+            if my != self.gen:               # a newer request came first: don't cut that one off
+                return
         self.stop_flag.set()                 # cut off whatever is playing now
         try:
             sd.stop()
@@ -199,17 +242,25 @@ class Speaker:
                 chunks = chunk_text(text)
                 if not chunks:
                     return
-                use_edge = True
+                voices = [("edge-tts", lambda c: self._edge_audio(c, voice, rate))]
+                if all(p.is_file() for p in kokoro_paths(self.models_dir)):   # no model files = skip, no error spam
+                    voices.append(("offline Kokoro voice", self._kokoro_audio))
+                voices.append(("Windows voice", lambda c: self._sapi_audio(c, rate)))
+                cur = 0                      # once a voice fails, the next one is kept for the rest of this say
 
                 def synth(c):
-                    nonlocal use_edge
-                    if use_edge:
+                    nonlocal cur
+                    err = None
+                    while cur < len(voices):
+                        name, fn = voices[cur]
                         try:
-                            return self._edge_audio(c, voice, rate)
+                            return fn(c)
                         except Exception as e:
-                            self.log(f"edge-tts failed ({e}); using offline Kokoro voice")
-                            use_edge = False
-                    return self._kokoro_audio(c)
+                            err = e
+                            cur += 1
+                            if cur < len(voices):
+                                self.log(f"{name} failed ({e}); using {voices[cur][0]}")
+                    raise RuntimeError(f"no voice worked: {err}")
 
                 with ThreadPoolExecutor(1) as ex:
                     nxt = ex.submit(synth, chunks[0])

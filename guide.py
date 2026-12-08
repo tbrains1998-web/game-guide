@@ -229,6 +229,7 @@ DEFAULTS = {
     "sense_game_dirs": {},    # game slug -> game folder, for installing the Sense helper (e.g. "phantom-blade-zero")
     "kokoro_models_dir": "",  # folder with kokoro-v1.0.onnx + voices-v1.0.bin ("" = models\ next to guide.py)
     "extra_vocab_file": "",   # optional text file with extra words for speech-to-text (comma separated, # = comment)
+    "mic_device": "",         # part of the microphone's name ("" = the Windows default input)
 }
 
 
@@ -726,12 +727,15 @@ class App:
         self.whisper_lock = threading.Lock()
         self.chunks = []
         self.stream = None
+        self.mic_name = "Windows default"    # the mic of the last recording (log + "didn't hear" message)
+        self.mics = None                     # mic names for the picker, read once
         self.cancel = False
         self.auto_detect = bool(CFG["auto_detect"])
         self.checked_exes: set[str] = set()   # unknown exes already looked at by the watcher
         self.tray = None
         self.overlay = None              # in-game overlay (overlay.Overlay), created in main()
         self.cur = None                  # the latest answer: {"steps", "marks", "pos", "shots"}
+        self.forgets = 0                 # +1 on every game switch / new chat (an answer being written is then stale)
         self.map_shots: set[str] = set()  # screenshot paths that looked like the game's map (fresh ones)
         self.strong_shots: set[str] = set()  # the ones that are surely the real map screen (not a legend list)
         self.old_map_shots: set[str] = set()  # last maps attached to a question as OLD (the player had moved on)
@@ -962,6 +966,7 @@ class App:
                 "candidate": self.candidate, "notes": self.game.notes if self.game else "",
                 "auto_detect": self.auto_detect, "startup": startup_enabled(),
                 "voice": self.voice, "voices": screenread.VOICES, "read_mode": self.read_mode,
+                "mics": self.mic_names(), "mic_device": CFG.get("mic_device", ""),
                 "read_key": CFG["hotkey_read"], "next_key": CFG["hotkey_next"],
                 "overlay": bool(CFG.get("overlay", True)), "overlay_key": CFG["hotkey_overlay"],
                 "where_key": CFG["hotkey_where"], "has_dossier": bool(self.game and self.game.dossier),
@@ -971,6 +976,16 @@ class App:
                 "sense": self.sense_state(), "sense_helper_installed": bool(self.sense_file()),
                 "sense_busy": self.sense_busy, "sense_available": self.sense is not None,
                 "brains": CFG["brain_order"], "hotkeys": [CFG["hotkey_talk"], CFG["hotkey_screenshot"]]}
+
+    def mic_names(self) -> list[str]:
+        if self.mics is None:       # PortAudio reads its device list once per run, so once is enough
+            try:
+                import sounddevice as sd
+                self.mics = mic_list(sd.query_devices(), sd.query_hostapis())
+            except Exception as e:
+                log(f"mic list failed: {e}")
+                self.mics = []
+        return self.mics
 
     def push_state(self):
         self.emit(self.state())
@@ -999,6 +1014,8 @@ class App:
         name = name.strip()
         if not name or (self.game and self.game.name == name and not exe):
             return
+        if not (self.game and self.game.name == name):
+            self.forget_answer()         # the old game's answer is not the latest one any more
         self.game = GameStore(name)
         self.game.save_meta()
         (BASE / "last_game.txt").write_text(name, encoding="utf-8")
@@ -1012,8 +1029,17 @@ class App:
         log(f"Game set: {name} ({exe or 'manual'})")
         self.start_sense()               # the new game's helper (or none): stop the old reader first
         self.push_state()
-        self.emit({"type": "history", "items": self.game.history()[-40:]})
+        for ev in self.history_events():
+            self.emit(ev)
         self.ensure_dossier()
+
+    def history_events(self) -> list[dict]:
+        """The chat for a (re)drawn window: the last 40 messages, then the step shown for the latest answer
+        (the window starts every answer at step 1; the server, overlay and voice may be further on)."""
+        evs = [{"type": "history", "items": self.game.history()[-40:]}]
+        if self.cur and self.cur["pos"]:
+            evs.append({"type": "step", "pos": self.cur["pos"]})
+        return evs
 
     def ensure_dossier(self, force: bool = False):
         """Research the game once in the background (chapters, bosses, points of no return, missables, bugs...).
@@ -1318,8 +1344,8 @@ class App:
             self.emit({"type": "read", **msg})
             # Clue catcher runs beside the read-aloud, never delays it.
             threading.Thread(target=self.catch_clues, args=(text, self.game), daemon=True).start()
-            self.emit({"type": "status", "text": "Reading aloud... (F8 again to stop)"})
-            self.speaker.say(text, self.voice, CFG["voice_rate"])
+            self.emit({"type": "status", "text": f"Reading aloud... ({CFG['hotkey_read'].upper()} again to stop)"})
+            self.speak_text(text)
             self.emit({"type": "status", "text": ""})
         finally:
             self.reading = False
@@ -1347,16 +1373,47 @@ class App:
         if self.recording:
             return
         self.chunks = []
+
+        def open_mic(dev):
+            s = sd.InputStream(device=dev, samplerate=16000, channels=1, dtype="float32",
+                               callback=lambda d, *_: self.chunks.append(d.copy()))
+            try:
+                s.start()
+            except Exception:
+                s.close()
+                raise
+            return s
+
+        want = CFG.get("mic_device") or ""
+        dev = None
         try:
-            self.stream = sd.InputStream(samplerate=16000, channels=1, dtype="float32",
-                                         callback=lambda d, *_: self.chunks.append(d.copy()))
-            self.stream.start()
+            dev = pick_mic(sd.query_devices(), sd.query_hostapis(), want)
+        except Exception as e:
+            log(f"mic list failed: {e}")
+        if want and dev is None:
+            log(f"Mic '{want}' not found; using the Windows default input")
+            self.emit({"type": "toast", "text": f"Mic '{want}' not found, using Windows default"})
+        try:
+            try:
+                self.stream = open_mic(dev)
+            except Exception as e:
+                if dev is None:
+                    raise
+                log(f"mic {dev} '{want}' failed to open ({e}); using the Windows default input")
+                self.emit({"type": "toast", "text": f"Mic '{want}' didn't open, using Windows default"})
+                dev = None
+                self.stream = open_mic(None)
+            try:
+                self.mic_name = sd.query_devices(dev, "input")["name"]
+            except Exception:
+                self.mic_name = want or "Windows default"
         except Exception as e:
             log(f"mic error: {e}")
             self.emit({"type": "toast", "text": f"Mic error: {e}"})
             beep(300, 300)
             return
         self.recording = True
+        self.rec_start = time.time()     # how long the key was held: a long press with no sound gets a message
         beep(900, 90)
         self.push_state()
         if not self.whisper:   # load while the player is still talking
@@ -1375,13 +1432,22 @@ class App:
         beep(600, 90)
         chunks, self.chunks = self.chunks, []
         self.push_state()
-        threading.Thread(target=self._transcribe, args=(chunks, send), daemon=True).start()
+        # The mic name goes with its chunks: the next recording may start on another mic before this runs.
+        threading.Thread(target=self._transcribe, daemon=True,
+                         args=(chunks, send, self.mic_name, time.time() - self.rec_start)).start()
 
-    def _transcribe(self, chunks, send):
-        if not chunks:
-            return
-        audio = np.concatenate(chunks).flatten()
+    def _transcribe(self, chunks, send, mic, held):
+        # Every way out clears the status, or "Listening..." / "Transcribing..." stays on screen forever.
+        audio = np.concatenate(chunks).flatten() if chunks else np.zeros(0, np.float32)
+        peak = float(np.abs(audio).max()) if len(audio) else 0.0
+        log(f"Mic: {mic} peak {peak:.4f} {len(audio) / 16000:.1f}s")
+        no_words = f"Didn't hear anything - check your mic ({mic}, level {peak:.3f})"
         if len(audio) < 16000 * 0.4:
+            self.emit({"type": "status", "text": ""})
+            # Held long enough to talk but no sound came in; a short tap stays quiet. The audio itself decides,
+            # not the hold time alone: the stream starts ~0.1 s after the key, so a real short question is shorter.
+            if held >= 0.4 and peak < 0.01:
+                self.emit({"type": "toast", "ms": 8000, "text": no_words})
             return
         self.emit({"type": "status", "text": "Transcribing..."})
         try:
@@ -1399,11 +1465,12 @@ class App:
             log(f"STT {len(audio) / 16000:.1f}s audio -> {time.time() - t0:.2f}s: {text}")
         except Exception as e:
             log(f"transcribe failed: {traceback.format_exc()}")
+            self.emit({"type": "status", "text": ""})
             self.emit({"type": "toast", "text": f"Transcription failed: {e}"})
             return
         if not text:
             self.emit({"type": "status", "text": ""})
-            self.emit({"type": "toast", "text": "Didn't catch that"})
+            self.emit({"type": "toast", "ms": 8000, "text": no_words})
             return
         if send:
             asyncio.run_coroutine_threadsafe(self.ask(text, source="voice"), self.loop)
@@ -1417,11 +1484,18 @@ class App:
             self.emit({"type": "toast", "text": "Still answering the last question..."})
             return
         if not self.game:
+            self.emit({"type": "status", "text": ""})     # a voice question left "Transcribing..." on screen
             self.emit({"type": "toast", "text": "Pick or type the game you're playing first (top of the window)."})
             beep(300, 250)
             return
         self.busy = True
         self.cancel = False
+        asked = self.forgets
+
+        def to_chat(ev):
+            # After a game switch or a new chat the window shows another chat: this answer is not drawn into it.
+            if self.forgets == asked:
+                self.emit(ev)
         level = level or self.level
         shots, self.pending_shots = list(self.pending_shots), []
         g = self.game
@@ -1541,8 +1615,6 @@ class App:
             req["image_sizes"] = sizes
             req["image_size"] = sizes[-1]
         answer, sources, used = "", [], None
-        stream_vis, first_spoken = "", False
-        first_step_re = re.compile(r"^\s*(?:1[.)]|[-•*])\s+(.+?)\n(?=\s*(?:2[.)]|[-•*])\s)", re.M)
         t0 = time.time()
         try:
             for bname in CFG["brain_order"]:
@@ -1558,17 +1630,11 @@ class App:
                         answer += ev["text"]
                         vis = filt.feed(ev["text"])
                         if vis:
-                            self.emit({"type": "token", "text": vis})
-                            stream_vis += vis
-                            if self.speak and not first_spoken:
-                                m1 = first_step_re.search(stream_vis)
-                                if m1:      # don't wait for the whole answer: read step 1 now
-                                    first_spoken = True
-                                    threading.Thread(target=self.say, args=(m1.group(1),), daemon=True).start()
+                            to_chat({"type": "token", "text": vis})
                     elif t == "reset":        # brain retracted the text so far (pre-search narration)
                         if answer:
-                            answer, filt, stream_vis = "", NotesFilter(), ""
-                            self.emit({"type": "reset"})
+                            answer, filt = "", NotesFilter()
+                            to_chat({"type": "reset"})
                     elif t == "status":
                         self.emit(ev)
                         if self.overlay:
@@ -1600,7 +1666,7 @@ class App:
                     used = bname
                     rest = filt.flush()
                     if rest:
-                        self.emit({"type": "token", "text": rest})
+                        to_chat({"type": "token", "text": rest})
                     break
                 self.emit({"type": "status", "text": f"{bname} unavailable ({(failed or 'no answer')[:120]}) - trying next..."})
             if used == "claude" and self.brain_warning:
@@ -1608,13 +1674,13 @@ class App:
                 log("Claude brain is back - warning cleared")
             if not used:
                 answer = "Sorry - none of the AI brains could answer. Check guide.log (is Ollama running / are you online?)."
-                self.emit({"type": "token", "text": answer})
+                to_chat({"type": "token", "text": answer})
         except Exception as e:
             log(f"ask failed: {traceback.format_exc()}")
             msg = ("\n\nSomething went wrong while answering - please ask again. "
                    f"(Details are in guide.log: {type(e).__name__})")
             answer += msg
-            self.emit({"type": "token", "text": msg})
+            to_chat({"type": "token", "text": msg})
         finally:
             answer, mark_list = marks.split_marks(answer, req.get("image_sizes"))
             # <legend>: what the map icons mean (from a legend screenshot or a guide) -> dossier.
@@ -1635,8 +1701,7 @@ class App:
                 update_vocab(g, notes + "\n" + visible)
             steps = overlay.split_steps(visible)
             msg = {"role": "assistant", "content": visible, "ts": time.time(), "brain": used,
-                   "sources": sources, "secs": round(time.time() - t0, 1), "first_spoken": first_spoken,
-                   "steps": steps}
+                   "sources": sources, "secs": round(time.time() - t0, 1), "steps": steps}
             snapped = []
             if shots and mark_list:
                 try:
@@ -1650,22 +1715,34 @@ class App:
                 except Exception as e:
                     log(f"marks render failed: {e}")
             g.append(msg)
-            self.cur = {"steps": steps, "marks": snapped, "pos": 0, "shots": shots}
-            self.emit({"type": "done", **msg})
+            # Game switched while answering: the answer only goes into g's history. By name: picking the same
+            # game again (e.g. its exe found) makes a new GameStore object for the same game.
+            same_game = bool(self.game) and self.game.name == g.name
+            if same_game:
+                self.cur = {"steps": steps, "marks": snapped, "pos": 0, "shots": shots}
+            to_chat({"type": "done", **msg})
             if self.overlay:
                 self.overlay.set_status("")
-                if steps and not self.cancel:
+                if steps and not self.cancel and same_game:
                     self.overlay.show_answer(steps, snapped, shots)
             self.busy = False
             self.push_state()
+            if self.forgets != asked:
+                self.emit({"type": "status", "text": ""})   # the window got no "done" to clear it
+                if self.game:
+                    for ev in self.history_events():          # redraw the chat from the saved record
+                        self.emit(ev)
             log(f"Answered via {used} in {msg['secs']}s")
-            # Read aloud: step 1 now (unless it was already spoken while streaming); F7 / Next speak the rest.
-            if self.speak and not first_spoken and steps and not self.cancel:
-                threading.Thread(target=self.say, args=(steps[0]["text"],), daemon=True).start()
+            # Read aloud: only step 1 (the shown step); F7 / Next read the rest one by one.
+            if self.speak and steps and not self.cancel and same_game:
+                self.say_shown_step()
 
     # ---- step navigation: window, overlay and voice move together
     def step(self, delta: int = 0, pos: int | None = None):
-        cur = self.cur
+        if self.busy:    # the window shows the answer being written, not self.cur: moving or reading cur is wrong
+            self.emit({"type": "toast", "text": "Wait for the answer to finish"})
+            return
+        cur = self.latest()
         if not cur or not cur["steps"]:
             return
         n = len(cur["steps"])
@@ -1675,30 +1752,61 @@ class App:
             if self.overlay:
                 self.overlay.finished()
             if self.speak:
-                self.speaker.stop()
-                threading.Thread(target=self.speaker.say, daemon=True,
-                                 args=("That was the last step.", self.voice, CFG["voice_rate"])).start()
+                gen = self.speaker.stop()
+                threading.Thread(target=self.speak_text, args=("That was the last step.", gen), daemon=True).start()
             return
         cur["pos"] = max(0, new)
         self.emit({"type": "step", "pos": cur["pos"]})
         if self.overlay:
             self.overlay.set_pos(cur["pos"])
         if self.speak:
-            self.speaker.stop()
-            threading.Thread(target=self.say, args=(cur["steps"][cur["pos"]]["text"],), daemon=True).start()
+            self.say_shown_step()
 
-    # ---- read aloud (Kokoro on CPU as the offline fallback)
-    def say(self, text: str):
-        """Read a guide answer aloud with the chosen natural voice."""
+    def say_shown_step(self):
+        """Stop what is being said and read the step now shown for the latest answer."""
+        cur = self.latest()
+        if not cur or not cur["steps"]:
+            return
+        gen = self.speaker.stop()        # ticket taken here, so the newest press wins even if its thread starts last
+        threading.Thread(target=self.say, args=(cur["steps"][cur["pos"]]["text"], gen), daemon=True).start()
+
+    def latest(self):
+        """The step state of the latest answer (self.cur). After a restart, a game switch or a new chat it is
+        rebuilt from the last answer in the history at step 1: the same answer and step the window shows."""
+        if self.cur is None and self.game:
+            m = next((m for m in reversed(self.game.history()) if m["role"] == "assistant"), None)
+            if m and m.get("steps"):
+                # shortcut: no circles (the history keeps no screenshot paths for them); a new answer has them again
+                self.cur = {"steps": m["steps"], "marks": [], "pos": 0, "shots": []}
+                if self.overlay:
+                    self.overlay.show_answer(m["steps"], [], [])
+        return self.cur
+
+    def forget_answer(self):
+        """A new game or a new chat: the old answer is not the latest one any more (window, overlay and voice
+        then follow the latest answer of the new chat, rebuilt by latest())."""
+        self.cur = None
+        self.forgets += 1
+        if self.overlay:
+            self.overlay.clear()
+
+    # ---- read aloud (Kokoro on CPU or the Windows voice as the offline fallback)
+    def say(self, text: str, gen: int | None = None):
+        """Read a guide answer aloud with the chosen natural voice. gen: ticket from speaker.stop()."""
+        clean = re.sub(r"\[\d+\]|https?://\S+|[*_#`>]", "", text)
+        clean = re.sub(r"^\s*(\d+)[.)]\s*", r"Step \1: ", clean, flags=re.M)
+        clean = re.sub(r"^\s*[-•]\s*", "", clean, flags=re.M)
+        # Each bullet becomes its own sentence so the voice pauses between steps.
+        clean = "\n\n".join(l.strip().rstrip(".") + "." for l in clean.splitlines() if l.strip())
+        self.speak_text(clean, gen)
+
+    def speak_text(self, text: str, gen: int | None = None):
+        """Blocking speaker.say. A failure is shown in the window, not only logged (the user heard silence)."""
         try:
-            clean = re.sub(r"\[\d+\]|https?://\S+|[*_#`>]", "", text)
-            clean = re.sub(r"^\s*(\d+)[.)]\s*", r"Step \1: ", clean, flags=re.M)
-            clean = re.sub(r"^\s*[-•]\s*", "", clean, flags=re.M)
-            # Each bullet becomes its own sentence so the voice pauses between steps.
-            clean = "\n\n".join(l.strip().rstrip(".") + "." for l in clean.splitlines() if l.strip())
-            self.speaker.say(clean, self.voice, CFG["voice_rate"])
+            self.speaker.say(text, self.voice, CFG["voice_rate"], gen=gen)
         except Exception as e:
             log(f"tts failed: {e}")
+            self.emit({"type": "toast", "text": f"Read aloud failed: {e}"})
 
 
 # Questions that mean "map mode" / "what's left mode" (only when the caller did not pick a mode).
@@ -1765,6 +1873,32 @@ def split_tag(answer: str, tag: str) -> tuple[str, str]:
 
 def split_notes(answer: str) -> tuple[str, str]:
     return split_tag(answer, "notes")
+
+
+# MME and DirectSound open any mic at 16 kHz; WASAPI refuses 16000 Hz. MME cuts names to 31 characters.
+def pick_mic(devices, hostapis, want: str):
+    """Index of the input device whose name contains `want` (any case), MME first, then DirectSound, then
+    any other host API. None = use the Windows default input (want is empty or nothing matches)."""
+    want = (want or "").strip().lower()
+    if not want:
+        return None
+    rank = {"MME": 0, "Windows DirectSound": 1}    # both open at 16 kHz; WASAPI refuses 16000 Hz
+    hits = [(rank.get(hostapis[d["hostapi"]]["name"], 2), i) for i, d in enumerate(devices)
+            if d["max_input_channels"] > 0 and want in d["name"].lower()]
+    return min(hits)[1] if hits else None
+
+
+def mic_list(devices, hostapis) -> list[str]:
+    """Input mic names for the picker: MME/DirectSound only, the Windows mappers left out, and a name cut
+    short by MME dropped when the full name is there too."""
+    names = []
+    for d in devices:
+        n = d["name"]
+        if (d["max_input_channels"] > 0 and hostapis[d["hostapi"]]["name"] in ("MME", "Windows DirectSound")
+                and n not in ("Microsoft Sound Mapper - Input", "Primary Sound Capture Driver") and n not in names):
+            names.append(n)
+    # MME cuts names to 31 characters; only such a name is a cut copy of a longer one.
+    return [n for n in names if not (len(n) == 31 and any(o != n and o.startswith(n) for o in names))]
 
 
 def load_vocab(game: GameStore | None) -> str:
@@ -1895,7 +2029,8 @@ async def events(request):
     try:
         await resp.write(f"data: {json.dumps(APP.state())}\n\n".encode())
         if APP.game:
-            await resp.write(f"data: {json.dumps({'type': 'history', 'items': APP.game.history()[-40:]})}\n\n".encode())
+            for ev in APP.history_events():      # a reload shows the same step as the server and overlay
+                await resp.write(f"data: {json.dumps(ev)}\n\n".encode())
         while True:
             try:
                 ev = await asyncio.wait_for(q.get(), timeout=3)   # short ping: a closed window is noticed fast
@@ -1978,7 +2113,8 @@ async def api_whatsleft(_):
         APP.emit({"type": "toast", "text": "Pick or type the game you're playing first (top of the window)."})
         return web.json_response({"ok": False})
     if not APP.pending_shots and not APP.game.last_map:
-        APP.emit({"type": "toast", "text": "I have no map yet - open the map and press F4 (or F11), then try again."})
+        APP.emit({"type": "toast", "text": f"I have no map yet - open the map and press {CFG['hotkey_where'].upper()} "
+                                             f"(or {CFG['hotkey_screenshot'].upper()}), then try again."})
         return web.json_response({"ok": False})
     asyncio.create_task(APP.ask("What's left to do in this area?", source="whatsleft", mode="whatsleft"))
     return web.json_response({"ok": True})
@@ -2045,9 +2181,10 @@ async def api_set(request):
             APP.read_mode = d["read_mode"]
         save_settings(voice=APP.voice, read_mode=APP.read_mode)
     if d.get("test_voice"):
-        threading.Thread(target=APP.speaker.say, daemon=True,
-                         args=("Hey. This is how I'll sound when I read notes and hints to you.", APP.voice,
-                               CFG["voice_rate"])).start()
+        threading.Thread(target=APP.speak_text, daemon=True,
+                         args=("Hey. This is how I'll sound when I read notes and hints to you.",)).start()
+    if "mic_device" in d:
+        save_settings(mic_device=str(d["mic_device"] or "").strip())
     if "auto_detect" in d:
         APP.auto_detect = bool(d["auto_detect"])
         APP.checked_exes.clear()
@@ -2058,6 +2195,10 @@ async def api_set(request):
         APP.level = d["level"]
     if "speak" in d:
         APP.speak = bool(d["speak"])
+        if not APP.speak:
+            APP.speaker.stop()
+        elif not APP.busy:           # while an answer is being written, its end reads its step 1
+            APP.say_shown_step()     # read the step shown now, don't wait for the next answer
     if "notes" in d and APP.game:
         APP.game.notes = d["notes"]
     if d.get("dismiss_candidate"):
@@ -2079,6 +2220,7 @@ async def api_set(request):
         APP.game.meta.pop("claude_session", None)
         APP.game.meta.pop("claude_session_mode", None)
         APP.game.save_meta()
+        APP.forget_answer()
         APP.emit({"type": "history", "items": []})
     APP.push_state()
     return web.json_response({"ok": True})
@@ -2340,13 +2482,13 @@ async def api_say(request):
     d = await request.json()
     text = (d.get("text") or "").strip()
     if d.get("step"):
-        APP.speaker.stop()
+        gen = APP.speaker.stop()     # ticket taken here: the newest Next/Back wins even if its thread starts last
         if text:
-            threading.Thread(target=APP.say, args=(text,), daemon=True).start()
+            threading.Thread(target=APP.say, args=(text, gen), daemon=True).start()
     elif APP.speaker.speaking:
         APP.speaker.stop()
     elif text:
-        threading.Thread(target=APP.speaker.say, args=(text, APP.voice, CFG["voice_rate"]), daemon=True).start()
+        threading.Thread(target=APP.speak_text, args=(text,), daemon=True).start()
     return web.json_response({"ok": True})
 
 

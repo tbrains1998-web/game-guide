@@ -95,11 +95,20 @@ The local brain searches with DuckDuckGo and reads the guide pages itself.
 `config.json` is made on the first start with plain defaults. `config.example.json` shows the common keys.
 A few useful ones:
 - `whisper_device`: `"cuda"` (NVIDIA GPU) or `"cpu"`.
+- `mic_device`: which microphone F10 records from. Part of the mic's name, for example `"Yeti"` (upper or
+  lower case does not matter). `""` = the Windows default input. You can also pick it in the window. If the
+  named mic is not found (or does not open), the Windows default input is used, the log says so, and the
+  window shows a short message ("Mic '...' not found, using Windows default" or "Mic '...' didn't open,
+  using Windows default"). When the mic gives no
+  words, the window shows "Didn't hear anything - check your mic" with the mic name and the sound level heard.
 - `speak_answers`, `voice`, `voice_rate`: reading answers out loud. Voices are Microsoft's online neural
-  voices (through edge-tts, free, no key).
-- `kokoro_models_dir`: folder for the offline voice that is used when the online voice fails. Put
-  `kokoro-v1.0.onnx` and `voices-v1.0.bin` (from the kokoro-onnx releases on GitHub) there. Empty = a
-  `models` folder next to `guide.py`.
+  voices (through edge-tts, free, no key). If the online voice fails, Game Guide uses the offline Kokoro
+  voice when its model files are there (see `kokoro_models_dir`), and otherwise the built-in Windows voice
+  (offline, nothing to download). If no voice works, the window shows a short "Read aloud failed" message.
+  Read aloud reads only the step shown: a new answer reads step 1, and Next / Back / F7 stop the current
+  speech and read the new step.
+- `kokoro_models_dir`: folder for the offline Kokoro voice. Put `kokoro-v1.0.onnx` and `voices-v1.0.bin`
+  (from the kokoro-onnx releases on GitHub) there. Empty = a `models` folder next to `guide.py`.
 - `extra_vocab_file`: optional text file with extra words (names) for speech recognition, comma separated.
 - `sense_game_dirs`: game folders for the Sense helper (see below).
 

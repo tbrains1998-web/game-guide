@@ -152,7 +152,7 @@
     </div>
     <button id="speak" title="Read answers aloud">🔊 Read aloud</button>
     <button id="auto" title="Switch game automatically based on which game window is in front">Auto-detect</button>
-    <button id="overlayBtn" title="Show the current step and its circle over the game itself (F6 hides/shows it in game)">Overlay</button>
+    <button id="overlayBtn" data-tk="overlay" title="Show the current step and its circle over the game itself (F6 hides/shows it in game)">Overlay</button>
     <span class="spacer"></span>
     <button id="startup" title="Start Game Guide quietly in the background when Windows starts">Start with Windows</button>
     <button id="clear" title="Start a fresh conversation (progress notes are kept)">New chat</button>
@@ -173,14 +173,14 @@
   <div class="inputrow">
     <textarea id="text" rows="1" placeholder="Where are you and what are you stuck on?"></textarea>
     <button id="mic" title="Click to talk, click again to send">🎤</button>
-    <button id="cam" title="Screenshot the game monitor (or press F11 in game)">📷</button>
+    <button id="cam" data-tk="shot" title="Screenshot the game monitor (or press F11 in game)">📷</button>
     <button id="send">Send</button>
   </div>
   <div class="row small">
     <span>In game: hold <kbd id="kTalk">F10</kbd> to ask · <kbd id="kShot">F11</kbd> screenshot · <kbd id="kNext">F7</kbd> next step · <kbd id="kOv">F6</kbd> overlay · <kbd id="kWhere">F4</kbd> where am I · <kbd id="kRead">F8</kbd> read text on screen aloud</span>
     <span class="spacer"></span>
-    <button id="readBtn" title="Read the text on the game screen out loud (F8 in game; press again to stop)">📖 Read screen</button>
-    <button id="whereBtn" title="Where am I? Chapter, area, objective and what's next (F4 in game also takes a screenshot)">📍 Where am I?</button>
+    <button id="readBtn" data-tk="read" title="Read the text on the game screen out loud (F8 in game; press again to stop)">📖 Read screen</button>
+    <button id="whereBtn" data-tk="where" title="Where am I? Chapter, area, objective and what's next (F4 in game also takes a screenshot)">📍 Where am I?</button>
     <button id="whatsleftBtn" title="What is still left to do in the area you are in (uses your latest map)">🗺 What's left here?</button>
     <button id="bossBtn" title="A compact card for the boss you're facing: phases, what to dodge, what to use, the plan">⚔ Boss tips</button>
     <button id="retry" title="The last answer failed in game: re-check it with the careful model and your screenshot">❌ Didn't work</button>
@@ -190,6 +190,9 @@
     <div class="row" style="margin-top:6px">
       <label>Voice <select id="voiceSel"></select></label>
       <button id="voiceTest">▶ Test</button>
+    </div>
+    <div class="row" style="margin-top:6px">
+      <label>Microphone <select id="micSel"><option value="">Windows default</option></select></label>
     </div>
     <div class="row" style="margin-top:6px">
       <label>Reading text on screen:
@@ -275,7 +278,7 @@
     <table>
       <tr><td><kbd id="kk1">F10</kbd> <span class="small">hold</span></td><td><b>Ask by voice</b><br><span class="small">Say where you are and what you're stuck on, then let go. Beep = listening, lower beep = sent.</span></td></tr>
       <tr><td><kbd id="kk4">F7</kbd></td><td><b>Next step</b><br><span class="small">Answers come one short step at a time. Shows the next step of the latest answer, and reads it out when Read aloud is on.</span></td></tr>
-      <tr><td><kbd id="kk5">F6</kbd></td><td><b>Hide / show the overlay</b><br><span class="small">The current step (and its circle) is shown over the game itself. F6 hides it until the next answer, or shows it again.</span></td></tr>
+      <tr><td><kbd id="kk5">F6</kbd></td><td><b>Hide / show the overlay</b><br><span class="small">The current step (and its circle) is shown over the game itself. <span data-k="overlay">F6</span> hides it until the next answer, or shows it again.</span></td></tr>
       <tr><td><kbd id="kk6">F4</kbd></td><td><b>Where am I?</b><br><span class="small">Takes a screenshot and answers in 3 lines: where you are, your objective right now, and what to do next. No spoilers or codes.</span></td></tr>
       <tr><td><kbd id="kk3">F8</kbd></td><td><b>Read the screen aloud</b><br><span class="small">Reads notes, letters, documents and subtitles on screen with the voice. Press again to stop.</span></td></tr>
       <tr><td><kbd id="kk2">F11</kbd></td><td><b>Attach a screenshot</b><br><span class="small">Sent along with your next question so the guide can see where you are. Press it again to attach more (up to 4), e.g. the clue first, then the puzzle.</span></td></tr>
@@ -287,15 +290,15 @@
       <tr><td>Nudge / Hint / Solution</td><td>How much to give away. Hint = where to look, never the code. Solution = exact answer.</td></tr>
       <tr><td>Just tell me</td><td>Re-asks your last question with the full solution.</td></tr>
       <tr><td>❌ Didn't work</td><td>The answer failed in game: the guide first re-gives the same steps more precisely (you may have pressed something wrong) and asks for a screenshot to check, before trying a different answer. Asking the same question twice does the same.</td></tr>
-      <tr><td>Puzzle from your screen</td><td>F11 on the clue or target (note, camera feed, pattern), F11 on the puzzle itself, then ask "solve this". The guide reads your target and current state, says what it read so you can check, then gives one move per step, circled.</td></tr>
+      <tr><td>Puzzle from your screen</td><td><span data-k="shot">F11</span> on the clue or target (note, camera feed, pattern), <span data-k="shot">F11</span> on the puzzle itself, then ask "solve this". The guide reads your target and current state, says what it read so you can check, then gives one move per step, circled.</td></tr>
       <tr><td>📷 + question</td><td>With a screenshot attached, the answer circles the buttons/items on it, one circle per step. Orange circle = the guide isn't sure which one.</td></tr>
-      <tr><td>🔊 Read aloud</td><td>Speaks the first step of every answer out loud (F7 reads the next one).</td></tr>
+      <tr><td>🔊 Read aloud</td><td>Reads only step 1 of each answer out loud. <span data-k="next">F7</span> or Next stops it and reads the new step. Turning it on reads the step shown now.</td></tr>
       <tr><td>🎮 Pick window</td><td>Choose your game from the open windows.</td></tr>
       <tr><td>Auto-detect</td><td>Switches game automatically when you play something else.</td></tr>
-      <tr><td>📍 Where am I?</td><td>Same as F4, from the window (press F11 first if you want it to look at the screen).</td></tr>
-      <tr><td>Map: F4 with the map open</td><td>Press F4 while the game map is on screen. The guide says where you are, where to go next, and draws the route on the map. Away from a checkpoint it uses your last map and tells you the nearest checkpoint to open it.</td></tr>
+      <tr><td>📍 Where am I?</td><td>Same as <span data-k="where">F4</span>, from the window (press <span data-k="shot">F11</span> first if you want it to look at the screen).</td></tr>
+      <tr><td>Map: <span data-k="where">F4</span> with the map open</td><td>Press <span data-k="where">F4</span> while the game map is on screen. The guide says where you are, where to go next, and draws the route on the map. Away from a checkpoint it uses your last map and tells you the nearest checkpoint to open it.</td></tr>
       <tr><td>🗺 What's left here?</td><td>A short list of what is still to do in the area you are in: done, probably not done, or unknown, with the undone ones circled on your latest map. Hint = rough place, Solution = exact spot.</td></tr>
-      <tr><td>Clues from F8</td><td>When F8 reads a note, sign or dialogue, tasks it mentions (a place to go, a code, a name) are saved as "Clue" lines in Progress notes, and "Where do I go?" keeps them in mind.</td></tr>
+      <tr><td>Clues from <span data-k="read">F8</span></td><td>When <span data-k="read">F8</span> reads a note, sign or dialogue, tasks it mentions (a place to go, a code, a name) are saved as "Clue" lines in Progress notes, and "Where do I go?" keeps them in mind.</td></tr>
       <tr><td>⚔ Boss tips</td><td>A compact card for the boss you're facing: phases, attacks to dodge and their tells, what to use, the common mistake, the plan. Any question with "boss" or "how do I beat" in it gets this format too.</td></tr>
       <tr><td>Overlay</td><td>Shows the current step over the game, with the circle drawn on the real button. Circles hide if you look away from where the screenshot was taken.</td></tr>
       <tr><td>Sense</td><td>Always on, no key needed. When a pickup or collectible is within range (10 m by default), its spot pulses on screen; off screen, a big arrow at the edge, with the distance, points to it. The sound is off by default: use the "Sound: on/off" button to turn it on (then a soft sound repeats, faster when closer). Needs the small helper in the game folder (Install helper, with the game closed). It only reads the game, it never changes it.</td></tr>
@@ -316,8 +319,8 @@ const md = t => DOMPurify.sanitize(marked.parse(t || ""), {ADD_ATTR: ["target"]}
 function linkify(el) { el.querySelectorAll("a").forEach(a => { a.target = "_blank"; a.rel = "noopener"; }); }
 function atBottom() { return log.scrollHeight - log.scrollTop - log.clientHeight < 80; }
 function scroll(force) { if (force || atBottom()) log.scrollTop = log.scrollHeight; }
-function toast(t) { const el = $("#toast"); el.textContent = t; el.style.display = "block";
-                    clearTimeout(toast.t); toast.t = setTimeout(() => el.style.display = "none", 4000); }
+function toast(t, ms) { const el = $("#toast"); el.textContent = t; el.style.display = "block";
+                    clearTimeout(toast.t); toast.t = setTimeout(() => el.style.display = "none", ms || 4000); }
 function setStatus(t, busy) { statusEl.textContent = t || ""; statusEl.className = busy ? "busy" : ""; }
 
 function emptyState() {
@@ -394,7 +397,7 @@ function fillBot(d, m, streaming) {
     body += `<div class="small"><a href="#" class="allToggle">${d._all ? "One step at a time" : "Show all " + steps.length + " steps"}</a></div>`;
   if (m.brain || m.secs) body += `<div class="meta">${m.brain || ""}${m.secs ? " · " + m.secs + "s" : ""}</div>`;
   d.innerHTML = body; linkify(d);
-  // Clicking in the window only speaks when "Read aloud" is on; F7 (in game) always speaks.
+  // Next/Back in the window and F7 in game read the new step only when "Read aloud" is on.
   d.querySelectorAll(".stepnav button").forEach(b => b.onclick = () => stepClick(d, b.dataset.a === "next" ? 1 : -1));
   const t = d.querySelector(".allToggle");
   if (t) { t.removeAttribute("target"); t.onclick = e => { e.preventDefault(); d._all = !d._all; fillBot(d, d._meta); }; }
@@ -419,6 +422,7 @@ function stepClick(d, delta) {
 function lastAnswer() { const a = log.querySelectorAll(".msg.assistant"); return a[a.length - 1]; }
 
 function applyState(s) {
+  const wasRec = !!S.recording;
   S = s;
   const bw = $("#brainWarn");
   if (bw) {
@@ -433,6 +437,10 @@ function applyState(s) {
   if (s.voices && !$("#voiceSel").options.length)
     $("#voiceSel").innerHTML = s.voices.map(([id, label]) => `<option value="${esc(id)}">${esc(label)}</option>`).join("");
   if (document.activeElement !== $("#voiceSel")) $("#voiceSel").value = s.voice;
+  const mics = (s.mics || []).concat(s.mic_device && !(s.mics || []).includes(s.mic_device) ? [s.mic_device] : []);
+  if ($("#micSel").options.length !== mics.length + 1)
+    $("#micSel").innerHTML = `<option value="">Windows default</option>` + mics.map(m => `<option value="${esc(m)}">${esc(m)}</option>`).join("");
+  if (document.activeElement !== $("#micSel")) $("#micSel").value = s.mic_device || "";
   if (document.activeElement !== $("#readMode")) $("#readMode").value = s.read_mode;
   if (s.read_key) $("#kRead").textContent = s.read_key.toUpperCase();
   if (s.next_key) $("#kNext").textContent = s.next_key.toUpperCase();
@@ -443,6 +451,11 @@ function applyState(s) {
   $("#overlayBtn").textContent = s.overlay ? "Overlay: on" : "Overlay: off";
   if (s.overlay_key) { $("#kOv").textContent = s.overlay_key.toUpperCase(); $("#kk5").textContent = s.overlay_key.toUpperCase(); }
   if (s.where_key) { $("#kWhere").textContent = s.where_key.toUpperCase(); $("#kk6").textContent = s.where_key.toUpperCase(); }
+  // Keys named inside help text follow your settings too (data-k = which key).
+  const keyOf = {shot: (s.hotkeys||[,"f11"])[1], next: s.next_key, overlay: s.overlay_key, where: s.where_key, read: s.read_key};
+  document.querySelectorAll("[data-k]").forEach(e => { if (keyOf[e.dataset.k]) e.textContent = keyOf[e.dataset.k].toUpperCase(); });
+  // Tooltips too (data-tk = which key): the key in the first title is swapped for the live one.
+  document.querySelectorAll("[data-tk]").forEach(e => { e._t = e._t || e.title; const k = keyOf[e.dataset.tk]; if (k) e.title = e._t.replace(/\bF\d+\b/, k.toUpperCase()); });
   $("#dossierState").textContent = s.dossier_building ? " - researching..." : (s.has_dossier ? "" : " - none yet");
   applySense(s);
   $("#auto").textContent = s.auto_detect ? "Auto-detect: on" : "Auto-detect: off";
@@ -452,7 +465,7 @@ function applyState(s) {
   $("#shotBox").style.display = shots.length ? "flex" : "none";
   $("#shotThumbs").innerHTML = shots.map((u, i) => `<span class="thumb"><img src="${u}"><button title="Remove this one" data-i="${i}">✕</button></span>`).join("");
   $("#shotThumbs").querySelectorAll("button").forEach(b => b.onclick = () => post("/api/set", {drop_shot: +b.dataset.i}));
-  $("#shotNote").textContent = shots.length === 1 ? "Screenshot will be sent with your next question (press F11 again to add the puzzle too)"
+  $("#shotNote").textContent = shots.length === 1 ? `Screenshot will be sent with your next question (press ${(s.hotkeys||[,"f11"])[1].toUpperCase()} again to add the puzzle too)`
                                                    : `${shots.length} screenshots will be sent with your next question`;
   if (document.activeElement !== $("#notes")) $("#notes").value = s.notes || "";
   $("#kTalk").textContent = (s.hotkeys||["f10"])[0].toUpperCase();
@@ -463,6 +476,7 @@ function applyState(s) {
     if (document.activeElement !== $("#candName")) $("#candName").value = s.candidate.title || "";
   } else c.style.display = "none";
   if (s.recording) setStatus("Listening... (release / click again to send)", true);
+  else if (wasRec) setStatus("");   // comes before "Transcribing...", so it never hides a newer status
   document.title = s.game ? `Game Guide · ${s.game}` : "Game Guide";
   emptyState();
 }
@@ -551,7 +565,7 @@ es.onmessage = e => {
       if (window.bootId && ev.boot && ev.boot !== window.bootId) { location.reload(); return; }
       window.bootId = window.bootId || ev.boot;
       applyState(ev); break;
-    case "history": log.innerHTML = ""; ev.items.forEach(addMsg); emptyState(); break;
+    case "history": log.innerHTML = ""; live = null; liveText = ""; ev.items.forEach(addMsg); emptyState(); break;
     case "read": addRead(ev); break;
     case "user": addUser(ev); live = null; liveText = ""; setStatus("Thinking...", true); break;
     case "status": setStatus(ev.text, !!ev.text); break;
@@ -567,7 +581,7 @@ es.onmessage = e => {
     }
     case "step": { const d = lastAnswer(); if (d) { d._all = false; d._pos = ev.pos; fillBot(d, d._meta); scroll(true); } break; }
     case "transcript": $("#text").value = ev.text; $("#text").focus(); setStatus(""); break;
-    case "toast": toast(ev.text); break;
+    case "toast": toast(ev.text, ev.ms); break;
   }
 };
 es.onerror = () => setStatus("Lost connection to Game Guide — is it still running?");
@@ -711,6 +725,7 @@ $("#bsClaudeLogin").onclick = async () => {
 $("#keys").onclick = e => { if (e.target.id === "keys") $("#keys").classList.remove("open"); };
 document.addEventListener("keydown", e => { if (e.key === "Escape") $("#keys").classList.remove("open"); });
 $("#voiceSel").onchange = () => post("/api/set", {voice: $("#voiceSel").value});
+$("#micSel").onchange = () => post("/api/set", {mic_device: $("#micSel").value});
 $("#readMode").onchange = () => post("/api/set", {read_mode: $("#readMode").value});
 $("#voiceTest").onclick = () => post("/api/set", {test_voice: true});
 $("#clear").onclick = () => { if (confirm("Start a new chat for this game? (Progress notes are kept.)")) post("/api/set", {clear_chat: true}); };
