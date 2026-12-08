@@ -57,7 +57,7 @@ LONG = " ".join(f"Sentence number {i} is here to make the text long enough for a
 def speaker(models_dir, edge_ok=True, kokoro_ok=True, sapi_ok=True):
     """A Speaker whose voices are fakes that record which one was asked for each chunk."""
     logs, used = [], []
-    s = sr.Speaker(logs.append, str(models_dir))
+    s = sr.Speaker(lambda m: m.startswith("Speak:") or logs.append(m), str(models_dir))   # timing line: not a fallback
 
     def fake(name, ok):
         def f(*a):

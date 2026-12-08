@@ -128,6 +128,9 @@ class Speaker:
     def say(self, text, voice, rate="+0%", gen=None):
         self.said.append(text)
 
+    def prefetch(self, texts, voice, rate="+0%"):     # audio made ahead: nothing to make here
+        pass
+
 
 def new_ns(app_holder=None):
     logs = []

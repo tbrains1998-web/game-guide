@@ -100,6 +100,9 @@ class Speaker:
     def say(self, text, voice, rate="+0%", gen=None):
         self.said.append(text)
 
+    def prefetch(self, texts, voice, rate="+0%"):     # audio made ahead: nothing to make here
+        pass
+
 
 class Overlay:
     def __init__(self):

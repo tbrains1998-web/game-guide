@@ -9,7 +9,11 @@ import json
 import math
 import re
 import subprocess
+import queue
 import threading
+import time
+from collections import OrderedDict
+from concurrent.futures import Future, wait as wait_futures
 from pathlib import Path
 
 import numpy as np
@@ -139,7 +143,8 @@ def sapi_rate(rate: str) -> int:
 
 class Speaker:
     """Speaks text with an edge-tts neural voice; synthesises the next chunk while the current one plays.
-    stop() interrupts immediately."""
+    stop() interrupts immediately. prefetch() makes audio ahead in the background so a later say() starts at once."""
+    CACHE_MAX = 40                       # chunks of made audio kept, oldest dropped first (~a few answers)
 
     def __init__(self, log=print, models_dir=None):
         self.log = log
@@ -150,6 +155,12 @@ class Speaker:
         self.gen = 0                     # every say()/stop() bumps it; older say() calls then go quiet
         self._gen_lock = threading.Lock()
         self._kokoro = None
+        self._kokoro_lock = threading.Lock()   # say() and the prefetch worker may both need the model first
+        self._cache = OrderedDict()      # (chunk, voice, rate) -> Future of float32 audio at 24 kHz
+        self._cache_lock = threading.Lock()
+        self._jobs = queue.Queue()       # (job id, texts, voice, rate) for the one prefetch worker
+        self._job = 0                    # id of the newest prefetch request; prefetch() and stop() bump it
+        self._worker = None
 
     def stop(self) -> int:
         """Cut off what is playing. Returns a ticket for say(gen=...): take it on the calling thread, so the
@@ -157,6 +168,7 @@ class Speaker:
         with self._gen_lock:
             self.gen += 1
             ticket = self.gen
+        self._drop_jobs()
         self.stop_flag.set()
         try:
             import sounddevice as sd
@@ -180,13 +192,14 @@ class Speaker:
         return np.frombuffer(d.samples, dtype=np.float32)
 
     def _kokoro_audio(self, text: str) -> np.ndarray:
-        if self._kokoro is None:
-            from kokoro_onnx import Kokoro
-            onnx, voices = kokoro_paths(self.models_dir)
-            if not (onnx.is_file() and voices.is_file()):
-                raise FileNotFoundError(f"offline voice model not found: put kokoro-v1.0.onnx and voices-v1.0.bin "
-                                        f"in {onnx.parent}")
-            self._kokoro = Kokoro(str(onnx), str(voices))
+        with self._kokoro_lock:
+            if self._kokoro is None:
+                from kokoro_onnx import Kokoro
+                onnx, voices = kokoro_paths(self.models_dir)
+                if not (onnx.is_file() and voices.is_file()):
+                    raise FileNotFoundError(f"offline voice model not found: put kokoro-v1.0.onnx and voices-v1.0.bin "
+                                            f"in {onnx.parent}")
+                self._kokoro = Kokoro(str(onnx), str(voices))
         samples, sr = self._kokoro.create(text, voice="af_heart", speed=1.05, lang="en-us")
         if sr != 24000:
             samples = np.interp(np.arange(0, len(samples), sr / 24000), np.arange(len(samples)), samples)
@@ -215,12 +228,111 @@ class Speaker:
         samples = np.interp(np.arange(0, len(samples), 22050 / 24000), np.arange(len(samples)), samples)
         return samples.astype(np.float32)
 
+    def _voice_chain(self, voice: str, rate: str):
+        """synth(chunk): edge-tts, then Kokoro (only when its model files exist), then the Windows voice.
+        Once a voice fails, the next one is kept for the rest of this chain."""
+        voices = [("edge-tts", lambda c: self._edge_audio(c, voice, rate))]
+        if all(p.is_file() for p in kokoro_paths(self.models_dir)):   # no model files = skip, no error spam
+            voices.append(("offline Kokoro voice", self._kokoro_audio))
+        voices.append(("Windows voice", lambda c: self._sapi_audio(c, rate)))
+        cur = 0
+
+        def synth(c):
+            nonlocal cur
+            err = None
+            while cur < len(voices):
+                name, fn = voices[cur]
+                try:
+                    return fn(c)
+                except Exception as e:
+                    err = e
+                    cur += 1
+                    if cur < len(voices):
+                        self.log(f"{name} failed ({e}); using {voices[cur][0]}")
+            raise RuntimeError(f"no voice worked: {err}")
+        synth.primary = lambda: cur == 0     # True while the first voice still works (only its audio is kept)
+        return synth
+
+    def _remember(self, key, fut: Future):
+        with self._cache_lock:
+            self._cache[key] = fut
+            self._cache.move_to_end(key)
+            while len(self._cache) > self.CACHE_MAX:
+                self._cache.popitem(last=False)
+
+    def _cached(self, key, my: int):
+        """Audio made earlier for key, or None. Waits for audio the prefetch worker is making right now
+        (never for queued work: a key is stored only when its making starts). my: the say() ticket; the wait
+        ends early when stop() or a newer say() replaced it."""
+        with self._cache_lock:
+            fut = self._cache.get(key)
+            if fut is not None:
+                self._cache.move_to_end(key)
+        if fut is None:
+            return None
+        end = time.monotonic() + 45     # a slow voice server can take 14 s a chunk; stop()/newer say end it at once
+        while not fut.done():
+            if my != self.gen or time.monotonic() > end:   # replaced, or stuck: say() moves on
+                return None
+            wait_futures([fut], timeout=0.1)
+        try:
+            return fut.result()
+        except Exception:                # failed: say() makes it itself
+            return None
+
+    def _drop_jobs(self) -> int:
+        """Forget the queued work ahead; the worker leaves its current job after the chunk it is making.
+        Returns the id for a new job."""
+        with self._cache_lock:
+            self._job += 1
+            while True:
+                try:
+                    self._jobs.get_nowait()
+                except queue.Empty:
+                    return self._job
+
+    def prefetch(self, texts, voice: str, rate: str = "+0%"):
+        """Make the audio of texts in the background (one worker thread, never plays sound, never blocks).
+        A later say() of the same text, voice and rate then plays it at once. Failures are only logged.
+        Only the newest request is worked on: it replaces older ones that are not done yet."""
+        self._jobs.put((self._drop_jobs(), list(texts), voice, rate))
+        with self._cache_lock:
+            if self._worker is None or not self._worker.is_alive():
+                self._worker = threading.Thread(target=self._prefetch_loop, daemon=True)
+                self._worker.start()
+
+    def _prefetch_loop(self):
+        while True:
+            try:                         # nothing may end the worker: say() makes any missing audio itself
+                job, texts, voice, rate = self._jobs.get()
+                for c in (c for t in texts for c in chunk_text(t)):
+                    if job != self._job:     # a newer request or stop()
+                        break
+                    key = (c, voice, rate)
+                    with self._cache_lock:
+                        if key in self._cache:
+                            continue
+                    fut = Future()
+                    self._remember(key, fut)
+                    try:
+                        fut.set_result(self._edge_audio(c, voice, rate))   # a say() waiting for it plays it
+                    except Exception as e:   # only edge ahead: a fallback voice's audio would not be kept anyway
+                        with self._cache_lock:
+                            if self._cache.get(key) is fut:
+                                del self._cache[key]
+                        fut.set_exception(e)     # a say() waiting for it makes it itself, with the full voice order
+                        self.log(f"making audio ahead failed ({e}); it is made when read")
+                        break
+            except Exception:
+                pass
+
     def say(self, text: str, voice: str, rate: str = "+0%", gen: int | None = None):
         """Blocking. Call from a worker thread. A newer say() or stop() replaces this one - calls
         never queue up behind each other (that read whole answers after a few F7 presses).
         gen: a ticket from stop() taken on the calling thread; None = take one now."""
         import sounddevice as sd
         from concurrent.futures import ThreadPoolExecutor
+        t0 = time.monotonic()
         with self._gen_lock:
             if gen is None:
                 self.gen += 1
@@ -228,11 +340,11 @@ class Speaker:
             my = gen
             if my != self.gen:               # a newer request came first: don't cut that one off
                 return
-        self.stop_flag.set()                 # cut off whatever is playing now
-        try:
-            sd.stop()
-        except Exception:
-            pass
+            self.stop_flag.set()             # cut off whatever is playing now; under the lock, so a newer
+            try:                             # say() cannot start playing between the check and this cut
+                sd.stop()
+            except Exception:
+                pass
         with self.lock:
             if my != self.gen:               # replaced while waiting for the previous one to finish
                 return
@@ -242,38 +354,46 @@ class Speaker:
                 chunks = chunk_text(text)
                 if not chunks:
                     return
-                voices = [("edge-tts", lambda c: self._edge_audio(c, voice, rate))]
-                if all(p.is_file() for p in kokoro_paths(self.models_dir)):   # no model files = skip, no error spam
-                    voices.append(("offline Kokoro voice", self._kokoro_audio))
-                voices.append(("Windows voice", lambda c: self._sapi_audio(c, rate)))
-                cur = 0                      # once a voice fails, the next one is kept for the rest of this say
+                chain = self._voice_chain(voice, rate)   # one chain per say: a failed voice stays skipped
 
                 def synth(c):
-                    nonlocal cur
-                    err = None
-                    while cur < len(voices):
-                        name, fn = voices[cur]
-                        try:
-                            return fn(c)
-                        except Exception as e:
-                            err = e
-                            cur += 1
-                            if cur < len(voices):
-                                self.log(f"{name} failed ({e}); using {voices[cur][0]}")
-                    raise RuntimeError(f"no voice worked: {err}")
+                    key = (c, voice, rate)
+                    audio = self._cached(key, my)
+                    if audio is not None:
+                        return audio, "cached"
+                    if my != self.gen:                   # replaced while waiting: make nothing
+                        return None, "stopped"
+                    audio = chain(c)
+                    if chain.primary():                  # a fallback voice's audio is not kept
+                        fut = Future()
+                        fut.set_result(audio)
+                        self._remember(key, fut)         # Back to this step is instant too
+                    return audio, "made"
 
-                with ThreadPoolExecutor(1) as ex:
+                ex = ThreadPoolExecutor(1)
+                try:
                     nxt = ex.submit(synth, chunks[0])
                     for i in range(len(chunks)):
-                        audio = nxt.result()
+                        while not nxt.done():            # replaced: free the lock now, not after this chunk's
+                            if my != self.gen:           # network call (the newest say would wait for it)
+                                return
+                            wait_futures([nxt], timeout=0.05)
+                        audio, how = nxt.result()
                         if i + 1 < len(chunks):
                             nxt = ex.submit(synth, chunks[i + 1])
                         if self.stop_flag.is_set() or my != self.gen:
                             break
+                        if i == 0:
+                            self.log(f"Speak: {len(text)} chars, sound after {time.monotonic() - t0:.2f} s ({how})")
                         sd.play(audio, 24000)
+                        if self.stop_flag.is_set() or my != self.gen:   # a stop() while the stream opened
+                            sd.stop()                                   # only stopped the stream before it
+                            break
                         sd.wait()
                         if self.stop_flag.is_set() or my != self.gen:
                             break
+                finally:
+                    ex.shutdown(wait=False, cancel_futures=True)   # a replaced chunk finishes on its own thread
             finally:
                 self.speaking = False
 

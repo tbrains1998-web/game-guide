@@ -1769,6 +1769,10 @@ class App:
             return
         gen = self.speaker.stop()        # ticket taken here, so the newest press wins even if its thread starts last
         threading.Thread(target=self.say, args=(cur["steps"][cur["pos"]]["text"], gen), daemon=True).start()
+        if self.speak:                   # make the audio of the steps after it now (next first), so Next starts at once
+            nxt = cur["steps"][cur["pos"] + 1:cur["pos"] + 9]       # at most 8: a new request replaces this one
+            if nxt:
+                self.speaker.prefetch([self.speech_text(s["text"]) for s in nxt], self.voice, CFG["voice_rate"])
 
     def latest(self):
         """The step state of the latest answer (self.cur). After a restart, a game switch or a new chat it is
@@ -1793,12 +1797,15 @@ class App:
     # ---- read aloud (Kokoro on CPU or the Windows voice as the offline fallback)
     def say(self, text: str, gen: int | None = None):
         """Read a guide answer aloud with the chosen natural voice. gen: ticket from speaker.stop()."""
+        self.speak_text(self.speech_text(text), gen)
+
+    def speech_text(self, text: str) -> str:
+        """A guide answer (or step) as the text the voice reads: no links, marks or list signs."""
         clean = re.sub(r"\[\d+\]|https?://\S+|[*_#`>]", "", text)
         clean = re.sub(r"^\s*(\d+)[.)]\s*", r"Step \1: ", clean, flags=re.M)
         clean = re.sub(r"^\s*[-•]\s*", "", clean, flags=re.M)
         # Each bullet becomes its own sentence so the voice pauses between steps.
-        clean = "\n\n".join(l.strip().rstrip(".") + "." for l in clean.splitlines() if l.strip())
-        self.speak_text(clean, gen)
+        return "\n\n".join(l.strip().rstrip(".") + "." for l in clean.splitlines() if l.strip())
 
     def speak_text(self, text: str, gen: int | None = None):
         """Blocking speaker.say. A failure is shown in the window, not only logged (the user heard silence)."""
